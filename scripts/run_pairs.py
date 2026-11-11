@@ -27,6 +27,10 @@ def selected_config(arguments: argparse.Namespace):
     overrides = {key: value for key, value in softening_values.items() if value is not None}
     if overrides:
         config = replace(config, softening=replace(config.softening, **overrides))
+    if arguments.boundary_mode is not None:
+        config = replace(config, boundary_mode=arguments.boundary_mode)
+    if arguments.preconvergence_iterations is not None:
+        config = replace(config, preconvergence_iterations=arguments.preconvergence_iterations)
     return config
 
 
@@ -44,6 +48,14 @@ def main() -> None:
     parser.add_argument("--softening-threshold", type=float, help="Trigger when current k exceeds this value")
     parser.add_argument("--recovery-rate", type=float, help="Per-phase geometric E recovery fraction")
     parser.add_argument("--minimum-e", type=float, help="Lower bound on softening target E")
+    parser.add_argument(
+        "--boundary-mode", choices=("fixed", "constant_force"),
+        help="fixed (default) holds boundary nodes; constant_force applies the healthy-lattice reactions as constant loads (Hall et al. 2024)",
+    )
+    parser.add_argument(
+        "--preconvergence-iterations", type=int,
+        help="Solver iterations for the shared initial relaxation; constant_force needs far more than fixed",
+    )
     parser.add_argument("--smoke-config", action="store_true", help=argparse.SUPPRESS)
     arguments = parser.parse_args()
     if arguments.workers < 1:

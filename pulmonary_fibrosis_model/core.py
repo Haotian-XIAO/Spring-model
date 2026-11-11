@@ -276,6 +276,40 @@ def compute_forces(
     return forces
 
 
+BOUNDARY_MODES = ("fixed", "constant_force")
+
+
+def boundary_loading(
+    config: ModelConfig, boundary_node_ids: np.ndarray
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """Return (free_nodes, external_forces, reference_points) for the boundary mode.
+
+    ``fixed`` reproduces the production behaviour exactly: boundary nodes never
+    move and no external load exists.  ``constant_force`` follows Hall et al.
+    2024: every node is free and each node carries a constant external force
+    equal to the support reaction it had in the healthy, uniformly pre-stretched
+    lattice.  The healthy lattice is therefore in exact equilibrium, and later
+    stiffening or softening lets the network contract or expand.
+    """
+
+    if config.boundary_mode == "fixed":
+        return np.where(boundary_node_ids == 0)[0], None, None
+    if config.boundary_mode == "constant_force":
+        reference_points, edges, _, _, _ = build_geometry(config)
+        healthy = np.full(len(edges), config.k_normal, dtype=np.float64)
+        internal = compute_forces(reference_points, edges, config.l0, healthy)
+        # Loads act on the labelled boundary only.  Interior nodes carry a
+        # residual of order 1e-6 because build_geometry rounds vertices to six
+        # decimals; it is left to the solver.  The loads are then shifted to
+        # zero net force so the free network cannot drift as a rigid body.
+        external = np.zeros_like(internal)
+        loaded = boundary_node_ids > 0
+        external[loaded] = -internal[loaded]
+        external[loaded] -= external[loaded].mean(axis=0)
+        return np.arange(len(reference_points)), external, reference_points
+    raise ValueError(f"Unknown boundary_mode: {config.boundary_mode!r}; expected one of {BOUNDARY_MODES}.")
+
+
 def mechanical_equilibrate(
     points: np.ndarray,
     edges: np.ndarray,
@@ -291,8 +325,30 @@ def mechanical_equilibrate(
     condition: str | None = None,
     E: np.ndarray | None = None,
     A: np.ndarray | None = None,
+    external_forces: np.ndarray | None = None,
+    reference_points: np.ndarray | None = None,
 ) -> tuple[np.ndarray, EquilibriumInfo]:
-    """The 0606 annealed force-relaxation algorithm with an explicit RNG."""
+    """The 0606 annealed force-relaxation algorithm with an explicit RNG.
+
+    With ``external_forces`` the minimized quantity is the total potential
+    energy, elastic energy minus the work of the constant loads measured from
+    ``reference_points``.  Without it the arithmetic is unchanged.
+    """
+
+    if external_forces is not None and reference_points is None:
+        raise ValueError("external_forces requires reference_points.")
+
+    def potential(positions: np.ndarray) -> float:
+        energy = compute_total_energy(positions, edges, l0, spring_constants)
+        if external_forces is not None:
+            energy -= float(np.sum(external_forces * (positions - reference_points)))
+        return energy
+
+    def total_forces(positions: np.ndarray) -> np.ndarray:
+        nodal = compute_forces(positions, edges, l0, spring_constants)
+        if external_forces is not None:
+            nodal = nodal + external_forces
+        return nodal
 
     current = points.copy()
     mu = config.mu
@@ -303,7 +359,7 @@ def mechanical_equilibrate(
         temperature=temperature, mu=mu,
     )
     try:
-        previous_energy = compute_total_energy(current, edges, l0, spring_constants)
+        previous_energy = potential(current)
     except NumericalInstabilityError as error:
         raise NumericalInstabilityError(_mechanical_diagnostic(
             stage=stage, outer_phase=outer_phase, iteration=0, condition=condition,
@@ -316,7 +372,7 @@ def mechanical_equilibrate(
 
     for iteration in range(1, max_iterations + 1):
         try:
-            forces = compute_forces(current, edges, l0, spring_constants)
+            forces = total_forces(current)
         except NumericalInstabilityError as error:
             raise NumericalInstabilityError(_mechanical_diagnostic(
                 stage=stage, outer_phase=outer_phase, iteration=iteration, condition=condition,
@@ -347,7 +403,7 @@ def mechanical_equilibrate(
             current_energy=previous_energy, temperature=temperature, mu=mu,
         )
         try:
-            new_energy = compute_total_energy(candidate, edges, l0, spring_constants)
+            new_energy = potential(candidate)
         except NumericalInstabilityError as error:
             raise NumericalInstabilityError(_mechanical_diagnostic(
                 stage=stage, outer_phase=outer_phase, iteration=iteration, condition=condition,
@@ -427,7 +483,7 @@ def make_initial_state(
         healthy = np.where(spring_constants == config.k_normal)[0]
 
     initial_fibrotic = spring_constants == config.k_fibrosis
-    free_nodes = np.where(boundary_nodes == 0)[0]
+    free_nodes, external_forces, reference_points = boundary_loading(config, boundary_nodes)
     points, pre_info = mechanical_equilibrate(
         points,
         edges,
@@ -441,6 +497,8 @@ def make_initial_state(
         condition="common_initialization",
         E=np.full(len(spring_constants), config.E_initial),
         A=spring_constants,
+        external_forces=external_forces,
+        reference_points=reference_points,
     )
     strain, stress = compute_strain_and_stress(points, edges, config.l0, spring_constants)
     n_springs = len(edges)

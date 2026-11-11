@@ -18,6 +18,7 @@ from .core import (
     EquilibriumInfo,
     ModelState,
     apply_softening,
+    boundary_loading,
     make_initial_state,
     mechanical_equilibrate,
     state_fingerprint,
@@ -134,7 +135,7 @@ def simulate(
     started = time.perf_counter()
     rows: list[dict[str, Any]] = [state_summary(state, phase=0)]
     write_spatial_snapshot(output_dir / "spatial_phase_0000.npz", state, phase=0)
-    free_nodes = np.where(state.boundary_node_ids == 0)[0]
+    free_nodes, external_forces, reference_points = boundary_loading(config, state.boundary_node_ids)
 
     for phase in range(1, config.agent_total_iterations + 1):
         # This retains the 0606 agent/area law.  Only E handling varies by condition.
@@ -155,6 +156,8 @@ def simulate(
             condition=condition,
             E=state.E,
             A=state.A,
+            external_forces=external_forces,
+            reference_points=reference_points,
         )
         # Phase-level QOIs are sampled after the mechanical solve.
         from .core import compute_strain_and_stress

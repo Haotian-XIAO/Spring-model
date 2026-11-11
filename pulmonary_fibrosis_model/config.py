@@ -47,6 +47,11 @@ class ModelConfig:
     agent_update_interval: int = 1500
     agent_total_iterations: int = 600
     stagnation_window: int = 20
+    # ``fixed`` holds every boundary node in place (production runs to date).
+    # ``constant_force`` frees every node and loads the boundary with constant
+    # forces equal to the support reactions of the healthy pre-stretched
+    # lattice, following Hall et al. 2024, so the network can change area.
+    boundary_mode: str = "fixed"
 
     At: float = 10.0
     A0: float = 1.0

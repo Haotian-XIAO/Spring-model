@@ -16,6 +16,8 @@ from pulmonary_fibrosis_model import generate_initial_state, run_pair, smoke_con
 from pulmonary_fibrosis_model.core import (
     NumericalInstabilityError,
     apply_softening,
+    boundary_loading,
+    build_geometry,
     mechanical_equilibrate,
     polygon_areas,
     state_fingerprint,
@@ -153,6 +155,66 @@ class PairedPipelineTests(unittest.TestCase):
         import json
 
         return json.loads(path.read_text(encoding="utf-8"))[key]
+
+
+class BoundaryModeTests(unittest.TestCase):
+    """Constant-force boundaries (Hall et al. 2024) next to the fixed default."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.fixed = smoke_config()
+        cls.force = replace(smoke_config(), boundary_mode="constant_force")
+
+    def test_fixed_mode_reproduces_pre_change_fingerprints(self) -> None:
+        # Recorded with the unmodified c48a3b3 code before boundary modes existed.
+        expected = {
+            "control": "3f10d2613bed29014bc352bc2c07234fdcd59f185d3144341c561a1252ff4264",
+            "softening": "59670660839ef882f4b55617e5f9b48319b73c4193862f98f7f76a071317dc7b",
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            run_pair(21, self.fixed, Path(temporary))
+            for branch, fingerprint in expected.items():
+                path = Path(temporary) / "seed_21" / branch / "run_metadata.json"
+                self.assertEqual(
+                    PairedPipelineTests._read_json_value(path, "final_state_fingerprint"), fingerprint, branch
+                )
+
+    def test_reaction_loads_are_balanced_and_on_the_boundary_only(self) -> None:
+        points, _, _, boundary, _ = build_geometry(self.force)
+        free, external, reference = boundary_loading(self.force, boundary)
+        self.assertEqual(len(free), len(points))
+        np.testing.assert_array_equal(reference, points)
+        np.testing.assert_allclose(external.sum(axis=0), 0.0, atol=1e-10)
+        arm = points - points.mean(axis=0)
+        moment = np.sum(arm[:, 0] * external[:, 1] - arm[:, 1] * external[:, 0])
+        self.assertAlmostEqual(float(moment), 0.0, places=9)
+        loaded = np.any(external != 0.0, axis=1)
+        self.assertTrue(np.all(boundary[loaded] > 0))
+        self.assertGreater(int(np.count_nonzero(loaded)), 0)
+
+    def test_healthy_lattice_is_in_equilibrium_under_constant_force(self) -> None:
+        points, edges, _, boundary, _ = build_geometry(self.force)
+        free, external, reference = boundary_loading(self.force, boundary)
+        healthy = np.full(len(edges), self.force.k_normal)
+        moved, _ = mechanical_equilibrate(
+            points, edges, self.force.l0, healthy, free, self.force, np.random.default_rng(0), 50,
+            external_forces=external, reference_points=reference,
+        )
+        # Interior vertices carry a ~1e-6 residual from six-decimal rounding.
+        self.assertLess(float(np.max(np.abs(moved - points))), 1e-4)
+
+    def test_constant_force_pair_runs_and_lets_the_area_change(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            result = run_pair(23, self.force, Path(temporary))
+            self.assertTrue(result["same_initial_state"])
+            snapshot = np.load(Path(temporary) / "seed_23" / "control" / "spatial_phase_0000.npz")
+            points, _, cells, _, _ = build_geometry(self.force)
+            healthy_area = float(polygon_areas(points, cells).sum())
+            self.assertGreater(abs(float(snapshot["cell_area"].sum()) - healthy_area), 1e-6)
+
+    def test_unknown_boundary_mode_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "boundary_mode"):
+            boundary_loading(replace(self.fixed, boundary_mode="periodic"), np.zeros(3, dtype=np.int32))
 
 
 if __name__ == "__main__":
